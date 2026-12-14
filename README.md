@@ -8,8 +8,12 @@
 [![Firebase Auth](https://img.shields.io/badge/Firebase_Auth-Google_SSO_Only-FFA000?logo=firebase&logoColor=black)](https://firebase.google.com/)
 [![Jest Tests](https://img.shields.io/badge/Jest_Tests-379_Passed-C21325?logo=jest&logoColor=white)](https://jestjs.io/)
 [![WCAG](https://img.shields.io/badge/WCAG_2.1-AA%2FAAA_Compliant-005A9C)](https://www.w3.org/WAI/standards-guidelines/wcag/)
+[![Vercel](https://img.shields.io/badge/Live_Demo-Vercel-000000?logo=vercel&logoColor=white)](https://lifelink-three-swart.vercel.app)
 
 LifeLink is an emergency response web application powered by **MongoDB (Mongoose)** and **Express.js / React**, using **Firebase Auth strictly for Google Sign-In**. It bridges standby blood donors, individuals in critical need, and medical facilities through smart donor matching, real-time inventory management, spatial UI design, and role-based workflows.
+
+> [!NOTE]
+> **Live Production Deployment:** **[https://lifelink-three-swart.vercel.app](https://lifelink-three-swart.vercel.app)** *(hosted on Vercel with the Vite React client and Express API serverless gateway on a single origin).*
 
 > [!WARNING]
 > **Security Note:** Real credentials and `.env` files are never committed to GitHub. Copy `.env.example` templates to `.env` in both `server/` and `client/` directories and configure your credentials locally.
@@ -389,6 +393,8 @@ MONGODB_URI=mongodb+srv://<username>:<password>@<cluster>.mongodb.net/lifelink?r
 MONGODB_DB_NAME=lifelink
 JWT_SECRET=your_super_secret_jwt_key
 FIREBASE_SERVICE_ACCOUNT_PATH=./serviceAccountKey.json
+# Or for serverless platforms (e.g. Vercel) without a local JSON file:
+# FIREBASE_SERVICE_ACCOUNT_JSON={"type":"service_account",...}
 NODE_ENV=development
 ```
 
@@ -400,7 +406,7 @@ cp client/.env.example client/.env
 
 Populate the Firebase Web SDK credentials from **Project Settings** > **General** > **Your apps** > **Web app**:
 ```env
-VITE_API_URL=http://localhost:5000/api
+VITE_API_BASE_URL=http://localhost:5000/api
 VITE_FIREBASE_API_KEY=your_api_key
 VITE_FIREBASE_AUTH_DOMAIN=your_project.firebaseapp.com
 VITE_FIREBASE_PROJECT_ID=your_project_id
@@ -472,6 +478,37 @@ Open your browser at **[http://localhost:5180](http://localhost:5180)**.
 
 > [!TIP]
 > The client Vite dev server runs on port **5180** with an automated proxy forwarding `/api/*` requests to the Express backend on `http://127.0.0.1:5000`.
+
+---
+
+## ☁️ Production Deployment (Vercel)
+
+LifeLink is deployed at **[https://lifelink-three-swart.vercel.app](https://lifelink-three-swart.vercel.app)** using a unified single-project Vercel setup so the Vite React SPA and Express API share the same origin (`/api/*`):
+
+- **`vercel.json`**: Installs client dependencies and production server dependencies (`npm install --prefix client && npm install --prefix server --omit=dev`), builds `client/dist`, sets `Cross-Origin-Opener-Policy: same-origin-allow-popups` for Firebase Google Sign-In popups, routes `/api/*` requests to `api/index.js`, and rewrites client routes to `/index.html` for `BrowserRouter`.
+- **`api/index.js`**: Serverless entrypoint that enables `trust proxy` for `express-rate-limit`, restores the `/api/...` path from Vercel rewrites, establishes a cached MongoDB connection on cold start, and delegates requests to `server/src/app.js`.
+- **`.vercelignore`**: Excludes `node_modules/`, local `.env*` secrets, `serviceAccountKey.json`, `docs/`, and test artifacts from deployment uploads.
+- **`server/src/config/db.js`**: Supports `FIREBASE_SERVICE_ACCOUNT_JSON` (raw or base64 JSON) alongside `FIREBASE_SERVICE_ACCOUNT_PATH` and preloads the ESM-only `jose` dependency for `firebase-admin` on Vercel's `nodejs26.x` runtime.
+
+### Vercel Environment Variables (`Production` & `Preview`)
+
+- **Client (`Config`)**: `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_STORAGE_BUCKET`, `VITE_FIREBASE_MESSAGING_SENDER_ID`, `VITE_FIREBASE_APP_ID`, and optional `VITE_FIREBASE_MEASUREMENT_ID`.
+- **Server (`Secret` / `Config`)**: `MONGODB_URI` *(MongoDB Atlas replica set with network access enabled)*, `MONGODB_DB_NAME`, `JWT_SECRET`, `FIREBASE_PROJECT_ID`, `FIREBASE_SERVICE_ACCOUNT_JSON`, `AI_PROVIDER`, `AI_API_KEY`, `AI_MODEL` (`gemini-3.5-flash-lite`), and `AI_TIMEOUT_MS` (`10000`). *(Do not set `NODE_ENV=production` as a Vercel build env var so Vite devDependencies still install during the client build.)*
+
+### Redeploying & Post-Deploy Checklist
+
+```bash
+# Authenticate and link (first time)
+vercel login
+vercel link --yes --project lifelink
+
+# Deploy to production
+vercel deploy --prod --yes
+```
+
+1. **Firebase Authorized Domains**: Ensure your Vercel domain (`lifelink-three-swart.vercel.app`) is added under **Firebase Console → Authentication → Settings → Authorized domains** for Google Sign-In.
+2. **Public Access**: If Vercel Team **Deployment Protection** (`Vercel Authentication`) is enabled for `*.vercel.app` URLs, disable it in **Project Settings → Deployment Protection** or attach a custom domain for unauthenticated public access.
+3. **Health Check**: Verify `GET /api/health` returns `200` with `"status": "connected"`.
 
 ---
 
@@ -593,7 +630,7 @@ LifeLink includes an embedded, role-aware, data-aware, and navigation-aware assi
   - Hospital A cannot query requests or matching donors belonging to Hospital B (fails closed).
   - Donors cannot see other users' contact information or exact coordinates.
 - **Immediate Greeting Shortcut**: Simple greetings ("hi", "hello", "thanks", "help") bypass external LLM calls and return an immediate role-specific greeting with 3 suggestion chips.
-- **Zero-Downtime Fallback Guarantee**: If `AI_PROVIDER=keyword`, `AI_API_KEY` is omitted, the network fails, or the request times out ($\ge 8000\text{ms}$), the server logs a single structured warning (with zero secrets) and seamlessly fulfills the user query via the rule-based keyword router (Provider A).
+- **Zero-Downtime Fallback Guarantee**: If `AI_PROVIDER=keyword`, `AI_API_KEY` is omitted, the network fails, or a request hits rate limits (`429`), high demand (`503`), or times out (`AI_TIMEOUT_MS`), [geminiService.js](server/src/services/geminiService.js) cycles through the configured Gemini model chain (preserving Gemini 3 `thoughtSignature` parts during tool calls) and seamlessly fulfills the user query via the rule-based keyword router (Provider A) if all models fail.
 
 ### Chat Endpoint Reference (`POST /api/ai/chat`)
 
@@ -637,14 +674,14 @@ LifeLink includes an embedded, role-aware, data-aware, and navigation-aware assi
 
 ### Environment Configuration
 
-Configure in `server/.env`:
+Configure in `server/.env` (and Vercel Environment Variables):
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `AI_PROVIDER` | `gemini` | `gemini` (primary) or `keyword` (fallback-only mode) |
 | `AI_API_KEY` | None | Google Gemini API key (or `GEMINI_API_KEY`) |
-| `AI_MODEL` | `gemini-2.5-flash` | Official Google GenAI model ID |
-| `AI_TIMEOUT_MS` | `8000` | Timeout in milliseconds before falling back to Provider A |
+| `AI_MODEL` | `gemini-3.8-flash` (`gemini-3.5-flash-lite` recommended) | Primary Google GenAI model ID overriding the fallback chain |
+| `AI_TIMEOUT_MS` | `6000` (`10000` in production) | Per-request timeout in milliseconds before advancing/falling back |
 
 ---
 
@@ -652,6 +689,8 @@ Configure in `server/.env`:
 
 ```
 LifeLink/
+├── api/
+│   └── index.js                     # Vercel serverless Express entrypoint (DB cold-start + proxy rewrite)
 ├── client/                          # React + Vite frontend (Port 5180)
 │   ├── src/
 │   │   ├── api/                     # Axios service API clients
@@ -684,7 +723,7 @@ LifeLink/
 │   │   ├── migrateDonationDates.js  # One-time idempotent donation date normalization & cooldown backfill
 │   │   └── syncIndexes.js           # Synchronize Mongoose schema & TTL/geo indexes
 │   ├── src/
-│   │   ├── config/                  # mongo.js, donation.js (cooldown & backdate constants), Firebase Auth
+│   │   ├── config/                  # mongo.js, db.js (MongoDB + Firebase Auth & jose ESM preload), donation.js
 │   │   ├── controllers/             # Express route handler controllers
 │   │   ├── middleware/              # JWT Auth, RoleGuard, Zod Validation, RateLimiter
 │   │   ├── models/                  # 11 Mongoose schemas, indexes, and virtual JSON transforms
@@ -707,7 +746,9 @@ LifeLink/
 ├── scripts/                         # QA & Verification Tools
 │   ├── check-contrast.js            # Automated WCAG 2.1 AA/AAA token contrast checker
 │   └── audit-pages.js               # Playwright + axe-core full-route auditor
+├── .vercelignore                    # Excludes local secrets, docs, tests, and node_modules from uploads
 ├── package.json                     # Monorepo management scripts
+├── vercel.json                      # Vercel install/build config, COOP headers, API & SPA rewrites
 └── README.md
 ```
 

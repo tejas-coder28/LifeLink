@@ -1,5 +1,7 @@
 const path = require('path');
 const fs = require('fs');
+const Module = require('module');
+const { pathToFileURL } = require('url');
 const { connectMongo, disconnectMongo, isMongoConnected, getDbName } = require('./mongo');
 
 let authInitialized = false;
@@ -63,6 +65,38 @@ function initFirebaseAuth() {
   const { getAuth } = require('firebase-admin/auth');
 
   const existingApps = admin.getApps();
+  const serviceAccountJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+
+  if (serviceAccountJson) {
+    let serviceAccount;
+    try {
+      const trimmed = serviceAccountJson.trim();
+      const rawJson = trimmed.startsWith('{')
+        ? trimmed
+        : Buffer.from(trimmed, 'base64').toString('utf8');
+      serviceAccount = JSON.parse(rawJson);
+    } catch (err) {
+      console.error(`❌ [Firebase Auth] Failed to parse FIREBASE_SERVICE_ACCOUNT_JSON: ${err.message}`);
+      throw err;
+    }
+
+    activeProjectId = serviceAccount.project_id || process.env.FIREBASE_PROJECT_ID || '';
+    const app = existingApps.length
+      ? existingApps[0]
+      : admin.initializeApp({
+          credential: admin.cert(serviceAccount),
+        });
+
+    auth = getAuth(app);
+    authInitialized = true;
+
+    if (activeProjectId) {
+      checkClientProjectId(activeProjectId);
+    }
+
+    return { admin, auth, projectId: activeProjectId };
+  }
+
   const serviceAccountPath = process.env.FIREBASE_SERVICE_ACCOUNT_PATH;
 
   if (!serviceAccountPath) {
@@ -140,10 +174,35 @@ function initFirebaseAuth() {
 }
 
 /**
+ * Preloads the ESM-only `jose` dependency into CommonJS cache so `firebase-admin` / `jwks-rsa`
+ * works on runtimes where synchronous `require(esm)` is disabled (e.g., Vercel Node.js Lambda).
+ */
+async function ensureJoseLoaded() {
+  if (process.env.NODE_ENV === 'test') return;
+  try {
+    const josePath = require.resolve('jose');
+    if (!require.cache[josePath]) {
+      const joseMod = await import(pathToFileURL(josePath).href);
+      const cachedModule = new Module(josePath);
+      cachedModule.exports = joseMod;
+      cachedModule.loaded = true;
+      require.cache[josePath] = cachedModule;
+    }
+  } catch (_) {
+    // Fall back to standard module resolution if jose is unavailable or already handled
+  }
+}
+
+/**
  * Primary database connection entry point (MongoDB) + Firebase Auth setup.
  */
 const connectDB = async (uriOverride = null, options = {}) => {
-  initFirebaseAuth();
+  await ensureJoseLoaded();
+  try {
+    initFirebaseAuth();
+  } catch (err) {
+    console.error(`❌ [Firebase Auth] Initialization failed: ${err.message}`);
+  }
   return await connectMongo(uriOverride, options);
 };
 

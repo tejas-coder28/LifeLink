@@ -153,7 +153,8 @@ async function generateChatReply(message, history = [], userContext = {}) {
   const toolDeclarations = getToolDeclarationsForRole(role);
   const systemInstruction = buildSystemInstruction(userContext);
 
-  // 2. Iterate over model chain; advance only on HTTP 429 (quota exceeded)
+  // 2. Iterate over model chain; advance on HTTP 429, 503 (high demand), or timeout
+  let lastFallbackReason = 'all models quota exhausted';
   for (let modelIndex = 0; modelIndex < config.modelChain.length; modelIndex++) {
     const currentModel = config.modelChain[modelIndex];
 
@@ -198,13 +199,18 @@ async function generateChatReply(message, history = [], userContext = {}) {
         const functionCalls = response.functionCalls;
 
         if (functionCalls && functionCalls.length > 0) {
-          // Record model turn in conversation history
-          contents.push({
-            role: 'model',
-            parts: functionCalls.map((fc) => ({
-              functionCall: { name: fc.name, args: fc.args || {} },
-            })),
-          });
+          // Preserve full model turn parts (including Gemini 3 thoughtSignature) when available
+          const modelContent = response.candidates?.[0]?.content;
+          if (modelContent && Array.isArray(modelContent.parts) && modelContent.parts.length > 0) {
+            contents.push(modelContent);
+          } else {
+            contents.push({
+              role: 'model',
+              parts: functionCalls.map((fc) => ({
+                functionCall: { name: fc.name, args: fc.args || {} },
+              })),
+            });
+          }
 
           // Execute function calls in parallel for speed
           const functionResponseParts = await Promise.all(
@@ -333,11 +339,23 @@ async function generateChatReply(message, history = [], userContext = {}) {
         'unknown';
       const status = Number(statusRaw) || statusRaw;
 
+      const isTimeout = Boolean(err.message && err.message.includes('timed out'));
+
       if (status === 429) {
         // Quota exceeded — try next model in chain
         console.warn(
           `[LifeLink AI] Quota exceeded on ${currentModel}, trying next model`
         );
+        lastFallbackReason = 'all models quota exhausted';
+        continue; // advance to next model
+      }
+
+      if (status === 503 || isTimeout) {
+        // Transient high demand or timeout — try next model in chain
+        console.warn(
+          `[LifeLink AI] ${isTimeout ? 'Timeout' : 'Service unavailable (503)'} on ${currentModel}, trying next model`
+        );
+        lastFallbackReason = `gemini failure (${errorClass} ${status})`;
         continue; // advance to next model
       }
 
@@ -348,10 +366,10 @@ async function generateChatReply(message, history = [], userContext = {}) {
     }
   }
 
-  // All models in chain exhausted due to quota
+  // All models in chain exhausted
   console.warn('[LifeLink AI] All models quota exhausted, falling back to keyword router');
   return await routeWithKeywords(message, userContext, {
-    fallbackReason: 'all models quota exhausted',
+    fallbackReason: lastFallbackReason,
   });
 }
 
